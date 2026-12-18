@@ -195,3 +195,6 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for the full contribution guide.
 
 <!-- handsoff-issue-268 -->
 - #268: Apply audit retention limits when appending invoice entries
+
+<!-- handsoff-issue-395 -->
+- #395: Validate custom subscription intervals before the first cycle
