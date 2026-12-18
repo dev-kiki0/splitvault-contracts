@@ -198,3 +198,6 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for the full contribution guide.
 
 <!-- handsoff-issue-395 -->
 - #395: Validate custom subscription intervals before the first cycle
+
+<!-- handsoff-issue-396 -->
+- #396: Explain creation-relative automatic archival and manual archive behavior
