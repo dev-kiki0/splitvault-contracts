@@ -153,6 +153,18 @@ fn test_record_created_overflow_is_atomic() {
     assert_eq!(before.invoice_count, 1);
     assert_eq!(before.total_volume, i128::MAX);
 
+    // Attempt one operation beyond the representab
+    let (env, split_id, dashboard_id) = setup();
+    let client = DashboardContractClient::new(&env, &dashboard_id);
+
+    let creator = Address::generate(&env);
+
+    // Seed a near-boundary aggregate: total_volume at i128::MAX.
+    client.record_created(&split_id, &creator, &i128::MAX);
+    let before = client.get_creator_dashboard(&creator);
+    assert_eq!(before.invoice_count, 1);
+    assert_eq!(before.total_volume, i128::MAX);
+
     // Attempt one operation beyond the representable limit.
     assert!(client.try_record_created(&split_id, &creator, &1_i128).is_err());
 
@@ -179,6 +191,16 @@ fn test_record_released_overflow_is_atomic() {
     client.record_released(&split_id, &creator, &i128::MAX);
     let before = client.get_creator_dashboard(&creator);
     assert_eq!(before.released_count, 1);
+    assert_eq!(before.released_volu
+    let (env, split_id, dashboard_id) = setup();
+    let client = DashboardContractClient::new(&env, &dashboard_id);
+
+    let creator = Address::generate(&env);
+    // Seed a near-boundary aggregate: released_volume at i128::MAX.
+    client.record_created(&split_id, &creator, &i128::MAX);
+    client.record_released(&split_id, &creator, &i128::MAX);
+    let before = client.get_creator_dashboard(&creator);
+    assert_eq!(before.released_count, 1);
     assert_eq!(before.released_volume, i128::MAX);
 
     // Attempt one operation beyond the representable limit.
@@ -193,6 +215,14 @@ fn test_record_released_overflow_is_atomic() {
     assert_eq!(after.released_volume, before.released_volume);
     assert_eq!(after.refunded_volume, before.refunded_volume);
     assert_eq!(env.events().all().len(), 2);
+
+    let asset = Address::generate(&env);
+
+    client.record_released_for_asset(&split_id, &creator, &asset, &1_000_i128);
+
+    let agg = client.get_asset_aggregate(&creator, &asset);
+    assert_eq!(agg.released_amount, 0);
+    assert_eq!(agg.refunded_amount, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -292,3 +322,151 @@ fn test_set_admin_rotates_admin() {
 }
 
 // ----------------------------------------
+/// After admin rotation, only the new admin can perform administrative actions (#84).
+#[test]
+fn test_old_admin_rejected_after_rotation() {
+    let env = Env::default();
+    let split_id = Address::generate(&env);
+    let admin = Address::generate(&env);
+    let dashboard_id = env.register(DashboardContract, ());
+
+    let client = DashboardContractClient::new(&env, &dashboard_id);
+    client.initialize(&admin, &split_id);
+
+    let new_admin = Address::generate(&env);
+    client.set_admin(&new_admin);
+
+    // Without mock_all_auths, the old admin cannot rotate the authorized contract.
+    let new_split = Address::generate(&env);
+    assert!(client.try_set_authorized_contract(&new_split).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// #391 — Shared enrollment mutation between entry points
+// ---------------------------------------------------------------------------
+
+/// Both enrollment entry points authorize different producers equivalently (#391).
+#[test]
+fn test_enrollment_entry_points_authorize_equivalently() {
+    let (env, _, dashboard_id) = setup();
+    let client = DashboardContractClient::new(&env, &dashboard_id);
+
+    let producer_a = Address::generate(&env);
+    let producer_b = Address::generate(&env);
+
+    client.register_split_contract(&producer_a);
+    client.set_authorized_contract(&producer_b);
+
+    assert!(client.is_authorized_split_contract(&producer_a));
+    assert!(client.is_authorized_split_contract(&producer_b));
+
+    // Both producers can report identically after enrollment.
+    let creator = Address::generate(&env);
+    client.record_created(&producer_a, &creator, &1000_i128);
+    client.record_created(&producer_b, &creator, &2000_i128);
+
+    let dash = client.get_creator_dashboard(&creator);
+    assert_eq!(dash.invoice_count, 2);
+    assert_eq!(dash.total_volume, 3000);
+}
+
+// ---------------------------------------------------------------------------
+// #389 — Dashboard instance isolation tests
+// ---------------------------------------------------------------------------
+
+/// Two dashboard instances configured against the same producer keep separate
+/// aggregates: recording against one leaves the other's view unchanged (#389).
+#[test]
+fn test_dashboard_instances_are_isolated() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let producer = Address::generate(&env);
+    let admin = Address::generate(&env);
+
+    let dashboard_a = env.register(DashboardContract, ());
+    let dashboard_b = env.register(DashboardContract, ());
+    let client_a = DashboardContractClient::new(&env, &dashboard_a);
+    let client_b = DashboardContractClient::new(&env, &dashboard_b);
+
+    client_a.initialize(&admin, &producer);
+    client_b.initialize(&admin, &producer);
+
+    let creator = Address::generate(&env);
+
+    // Record activity against dashboard A only.
+    client_a.record_created(&producer, &creator, &1000_i128);
+    client_a.record_released(&producer, &creator, &400_i128);
+
+    // Dashboard A reflects the recorded activity.
+    let dash_a = client_a.get_creator_dashboard(&creator);
+    assert_eq!(dash_a.invoice_count, 1);
+    assert_eq!(dash_a.total_volume, 1000);
+    assert_eq!(dash_a.released_count, 1);
+    assert_eq!(dash_a.released_volume, 400);
+
+    // Dashboard B's view for the same creator is unchanged.
+    let dash_b = client_b.get_creator_dashboard(&creator);
+    assert_eq!(dash_b.invoice_count, 0);
+    assert_eq!(dash_b.total_volume, 0);
+    assert_eq!(dash_b.released_count, 0);
+    assert_eq!(dash_b.refunded_count, 0);
+    assert_eq!(dash_b.released_volume, 0);
+    assert_eq!(dash_b.refunded_volume, 0);
+
+    // Recording against dashboard B does not affect dashboard A.
+    client_b.record_created(&producer, &creator, &250_i128);
+
+    let dash_a_after = client_a.get_creator_dashboard(&creator);
+    assert_eq!(dash_a_after.invoice_count, 1);
+    assert_eq!(dash_a_after.total_volume, 1000);
+    assert_eq!(dash_a_after.released_count, 1);
+    assert_eq!(dash_a_after.released_volume, 400);
+
+    let dash_b_after = client_b.get_creator_dashboard(&creator);
+    assert_eq!(dash_b_after.invoice_count, 1);
+    assert_eq!(dash_b_after.total_volume, 250);
+}
+
+#[test]
+fn test_legacy_dashboard_record_reads_and_updates_without_losing_totals() {
+    let (env, split_id, dashboard_id) = setup();
+    let client = DashboardContractClient::new(&env, &dashboard_id);
+    client.initialize(&admin, &split_id);
+
+    // Seed a pre-#113 LegacyCreatorDashboard record directly in persistent storage.
+    let legacy = LegacyCreatorDashboard {
+        invoice_count: 4,
+        total_volume: 10_000,
+        released_count: 2,
+        refunded_count: 1,
+        released_volume: 6_000,
+    };
+    env.as_contract(&dashboard_id, || {
+        env.storage()
+            .persistent()
+            .set(&creator_dashboard_key(&creator), &legacy);
+    });
+
+    // Compatible read path returns all legacy totals with refunded_volume defaulting to 0.
+    let read_legacy = client.get_creator_dashboard(&creator);
+    assert_eq!(read_legacy.invoice_count, 4);
+    assert_eq!(read_legacy.total_volume, 10_000);
+    assert_eq!(read_legacy.released_count, 2);
+    assert_eq!(read_legacy.refunded_count, 1);
+    assert_eq!(read_legacy.released_volume, 6_000);
+    assert_eq!(read_legacy.refunded_volume, 0);
+
+    // Subsequent updates upgrade the stored record without losing any prior totals.
+    client.record_refunded(&split_id, &creator, &1_500_i128);
+    client.record_created(&split_id, &creator, &2_500_i128);
+
+    let updated = client.get_creator_dashboard(&creator);
+    assert_eq!(updated.invoice_count, 5);
+    assert_eq!(updated.total_volume, 12_500);
+    assert_eq!(updated.released_count, 2);
+    assert_eq!(updated.refunded_count, 2);
+    assert_eq!(updated.released_volume, 6_000);
+    assert_eq!(updated.refunded_volume, 1_500);
+}
+}
